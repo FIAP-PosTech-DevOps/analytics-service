@@ -29,4 +29,8 @@ ENV PATH=/home/appuser/.local/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1
 USER 1000
 EXPOSE 8005
-CMD ["gunicorn", "--bind", "0.0.0.0:8005", "--access-logfile", "-", "app:app"]
+# opentelemetry-instrument liga a instrumentação automática antes de o
+# gunicorn importar o app. A configuração (endpoint do Collector, nome do
+# serviço, protocolo) vem das variáveis OTEL_* do Deployment. Para rodar
+# sem Collector (docker-compose, teste local), use OTEL_SDK_DISABLED=true.
+CMD ["opentelemetry-instrument", "gunicorn", "--bind", "0.0.0.0:8005", "--access-logfile", "-", "app:app"]

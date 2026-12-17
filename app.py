@@ -9,6 +9,9 @@ import boto3
 from botocore.exceptions import NoCredentialsError, ClientError
 from flask import Flask, jsonify
 from dotenv import load_dotenv
+from opentelemetry import propagate, trace
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.trace import SpanKind, Status, StatusCode
 
 # Configura o logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -49,10 +52,46 @@ except Exception as e:
     sys.exit(1)
 
 
+# --- Telemetria ---
+# A instrumentação automática (opentelemetry-instrument, no Dockerfile) cobre
+# Flask e boto3. O que ela não faz é ligar a mensagem ao trace de quem a
+# enviou: o evaluation-service grava o `traceparent` nos MessageAttributes
+# (sqs.go) e aqui ele é extraído para abrir o span de consumo como FILHO do
+# span de envio. É isso que coloca o analytics-service no mesmo trace
+# distribuído e no Service Map do APM.
+tracer = trace.get_tracer("analytics-service")
+QUEUE_NAME = SQS_QUEUE_URL.rstrip("/").rsplit("/", 1)[-1]
+
+
+def trace_context_from(message):
+    """ Extrai o contexto W3C (traceparent/tracestate) dos MessageAttributes """
+    carrier = {
+        name: attr.get("StringValue")
+        for name, attr in message.get("MessageAttributes", {}).items()
+        if attr.get("DataType") == "String"
+    }
+    return propagate.extract(carrier)
+
+
 # --- SQS Worker ---
 
 def process_message(message):
     """ Processa uma única mensagem SQS e a insere no DynamoDB """
+    with tracer.start_as_current_span(
+        f"process {QUEUE_NAME}",
+        context=trace_context_from(message),
+        kind=SpanKind.CONSUMER,
+        attributes={
+            "messaging.system": "aws_sqs",
+            "messaging.destination.name": QUEUE_NAME,
+            "messaging.operation.type": "process",
+            "messaging.message.id": message.get("MessageId", ""),
+        },
+    ) as span:
+        _process_message(message, span)
+
+
+def _process_message(message, span):
     try:
         log.info(f"Processando mensagem ID: {message['MessageId']}")
         body = json.loads(message['Body'])
@@ -83,14 +122,20 @@ def process_message(message):
             ReceiptHandle=message['ReceiptHandle']
         )
 
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as e:
         log.error(f"Erro ao decodificar JSON da mensagem ID: {message['MessageId']}")
+        span.record_exception(e)
+        span.set_status(Status(StatusCode.ERROR, "JSON inválido"))
         # Não deleta a mensagem, pode ser uma "poison pill"
     except ClientError as e:
         log.error(f"Erro do Boto3 (DynamoDB ou SQS) ao processar {message['MessageId']}: {e}")
+        span.record_exception(e)
+        span.set_status(Status(StatusCode.ERROR, "erro da AWS"))
         # Não deleta a mensagem, tenta novamente
     except Exception as e:
         log.error(f"Erro inesperado ao processar {message['MessageId']}: {e}")
+        span.record_exception(e)
+        span.set_status(Status(StatusCode.ERROR, str(e)))
         # Não deleta a mensagem, tenta novamente
 
 
@@ -99,12 +144,17 @@ def sqs_worker_loop():
     log.info("Iniciando o worker SQS...")
     while True:
         try:
-            # Long-polling: espera até 20s por mensagens
-            response = sqs_client.receive_message(
-                QueueUrl=SQS_QUEUE_URL,
-                MaxNumberOfMessages=10,  # Processa em lotes de até 10
-                WaitTimeSeconds=20
-            )
+            # Long-polling: espera até 20s por mensagens. MessageAttributeNames
+            # traz o `traceparent` gravado pelo evaluation-service. A chamada
+            # roda sem instrumentação: um span a cada 20 s de fila vazia seria
+            # só ruído no APM; o que importa é o span de processamento.
+            with suppress_instrumentation():
+                response = sqs_client.receive_message(
+                    QueueUrl=SQS_QUEUE_URL,
+                    MaxNumberOfMessages=10,  # Processa em lotes de até 10
+                    WaitTimeSeconds=20,
+                    MessageAttributeNames=["All"],
+                )
 
             messages = response.get('Messages', [])
             if not messages:
